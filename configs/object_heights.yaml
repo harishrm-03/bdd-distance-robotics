@@ -1,0 +1,13 @@
+# Approximate real-world object heights in metres. Adjust for your deployment.
+# Distance is estimated from the vertical bounding-box extent, so truncation,
+# occlusion, pose, and detector box quality directly affect the result.
+person: 1.7
+rider: 1.7
+car: 1.5
+truck: 3.2
+bus: 3.2
+train: 4.0
+motorcycle: 1.2
+bicycle: 1.2
+traffic light: 0.8
+traffic_sign: 0.9
