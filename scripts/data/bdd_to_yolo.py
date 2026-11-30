@@ -43,7 +43,9 @@ BDD_CATEGORY_TO_ID = {
     "truck": 3,
     "bus": 4,
     "train": 5,
+    "motor": 6,
     "motorcycle": 6,
+    "bike": 7,
     "bicycle": 7,
     "traffic light": 8,
     "traffic sign": 9,
@@ -51,7 +53,7 @@ BDD_CATEGORY_TO_ID = {
 IMAGE_SUFFIXES = {".jpg", ".jpeg"}
 LABEL_JSON_NAMES = (
     "bdd100k_labels_images_train.json",
-    "bdd100k_labels_images_val.json",
+    "bdd100k_labels_images_test.json",
 )
 
 
@@ -220,18 +222,152 @@ def image_label_lines(
     return lines, class_instances, ignored
 
 
-def split_by_filename_hash(records: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+def split_by_class_hash(
+    records: list[dict[str, Any]],
+) -> dict[str, list[dict[str, Any]]]:
+    total_instances: Counter[int] = Counter()
+    total_images: Counter[int] = Counter()
+    for record in records:
+        for class_id, instance_count in record["class_instances"].items():
+            total_instances[class_id] += instance_count
+            total_images[class_id] += 1
+
+    unsplittable = [
+        CLASS_NAMES[class_id]
+        for class_id in sorted(total_instances)
+        if total_images[class_id] < 2
+    ]
+    if unsplittable:
+        raise ValueError(
+            "Cannot place every present class in both splits; these classes "
+            "occur in fewer than two images: " + ", ".join(unsplittable)
+        )
+
+    val_instance_targets = {
+        class_id: max(1, math.ceil(instance_count * 0.2))
+        for class_id, instance_count in total_instances.items()
+    }
+    val_instances: Counter[int] = Counter()
+    val_images: Counter[int] = Counter()
+    selected: set[str] = set()
+
+    def stable_hash(record: dict[str, Any]) -> bytes:
+        return hashlib.sha256(
+            record["filename"].casefold().encode("utf-8")
+        ).digest()
+
     ordered = sorted(
         records,
         key=lambda record: (
-            hashlib.sha256(record["filename"].casefold().encode("utf-8")).digest(),
+            min(
+                (
+                    total_instances[class_id],
+                    total_images[class_id],
+                    class_id,
+                )
+                for class_id in record["class_instances"]
+            ),
+            stable_hash(record),
             record["filename"].casefold(),
         ),
     )
-    train_count = (len(ordered) * 8) // 10
-    if len(ordered) > 1:
-        train_count = min(max(train_count, 1), len(ordered) - 1)
-    return {"train": ordered[:train_count], "val": ordered[train_count:]}
+    hash_ordered = sorted(
+        records,
+        key=lambda record: (stable_hash(record), record["filename"].casefold()),
+    )
+
+    def can_add_to_val(record: dict[str, Any]) -> bool:
+        for class_id, instance_count in record["class_instances"].items():
+            if total_instances[class_id] - val_instances[class_id] - instance_count < 1:
+                return False
+            if total_images[class_id] - val_images[class_id] - 1 < 1:
+                return False
+        return True
+
+    while any(
+        val_instances[class_id] < target
+        for class_id, target in val_instance_targets.items()
+    ):
+        unmet_classes = [
+            class_id
+            for class_id, target in val_instance_targets.items()
+            if val_instances[class_id] < target
+        ]
+        rarest_unmet = min(
+            unmet_classes,
+            key=lambda class_id: (
+                total_instances[class_id],
+                total_images[class_id],
+                class_id,
+            ),
+        )
+        candidate = next(
+            (
+                record
+                for record in ordered
+                if record["filename"].casefold() not in selected
+                and record["class_instances"].get(rarest_unmet, 0) > 0
+                and can_add_to_val(record)
+            ),
+            None,
+        )
+        if candidate is None:
+            class_name = CLASS_NAMES[rarest_unmet]
+            raise ValueError(
+                f"Cannot meet the validation quota for {class_name} "
+                "while keeping every class represented in training."
+            )
+        selected.add(candidate["filename"].casefold())
+        for class_id, instance_count in candidate["class_instances"].items():
+            val_instances[class_id] += instance_count
+            val_images[class_id] += 1
+
+    target_val_images = max(1, math.ceil(len(records) * 0.2))
+    target_val_images = min(target_val_images, len(records) - 1)
+    for candidate in hash_ordered:
+        if len(selected) >= target_val_images:
+            break
+        if (
+            candidate["filename"].casefold() not in selected
+            and can_add_to_val(candidate)
+        ):
+            selected.add(candidate["filename"].casefold())
+            for class_id, instance_count in candidate["class_instances"].items():
+                val_instances[class_id] += instance_count
+                val_images[class_id] += 1
+
+    val_records = [
+        record for record in records if record["filename"].casefold() in selected
+    ]
+    train_records = [
+        record for record in records if record["filename"].casefold() not in selected
+    ]
+    if not val_records or not train_records:
+        raise ValueError("Class-stratified split must contain train and val images.")
+    return {"train": train_records, "val": val_records}
+
+
+def print_split_class_counts(
+    splits: dict[str, list[dict[str, Any]]],
+) -> None:
+    totals = {
+        split: Counter(
+            {
+                class_id: sum(
+                    record["class_instances"].get(class_id, 0)
+                    for record in records
+                )
+                for class_id in range(len(CLASS_NAMES))
+            }
+        )
+        for split, records in splits.items()
+    }
+    print("Per-class split verification (instances):")
+    for class_id, class_name in enumerate(CLASS_NAMES):
+        print(
+            f"  {class_name}: train={totals['train'][class_id]}, "
+            f"val={totals['val'][class_id]}"
+        )
 
 
 def write_dataset_yaml() -> None:
@@ -272,7 +408,8 @@ def write_distribution(
         "# BDD100K 10k class distribution",
         "",
         "Generated from the matched images with at least one retained detection.",
-        "The split is deterministic, based on the SHA256 hash of each filename.",
+        "The split prioritizes rare classes for validation, then uses a "
+        "filename SHA256 hash for remaining image assignments.",
         "",
         f"- Matched images: {matched_count}",
         f"- Unmatched images: {len(unmatched_names)}",
@@ -364,7 +501,8 @@ def main() -> None:
     if not records:
         raise ValueError("No matched images contain a valid detection to export.")
 
-    splits = split_by_filename_hash(records)
+    splits = split_by_class_hash(records)
+    print_split_class_counts(splits)
     for split, split_records in splits.items():
         image_dir = OUTPUT_IMAGE_DIR / split
         label_dir = OUTPUT_LABEL_DIR / split
